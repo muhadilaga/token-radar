@@ -93,6 +93,11 @@ tbody tr[data-selected="true"] { background: var(--accent-dim); }
 .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .badge.derivative::before { background: var(--warn); }
 .badge.live::before { background: var(--teal); }
+.badge.verdict-farm { color: var(--accent); }
+.badge.verdict-farm::before { background: var(--accent); }
+.badge.verdict-thin { color: var(--warn); }
+.badge.verdict-thin::before { background: var(--warn); }
+.badge.verdict-skip::before { background: var(--faint); }
 
 .section { margin-top: 20px; padding: 24px; display: grid; gap: 14px; }
 .formula { font-family: var(--font-num); font-size: 13px; line-height: 1.75; color: var(--muted); overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }

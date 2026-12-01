@@ -1,4 +1,4 @@
-// Token Radar's model, version radar-3: one sealed snapshot in, one ranked board out.
+// Token Radar's model, version radar-4: one sealed snapshot in, one ranked board out.
 //
 // The board ranks every pre-token protocol the snapshot carries (the 40-slug watchlist is the
 // floor, never the ceiling). A protocol is pre-token when its record carries no token at all:
@@ -70,11 +70,11 @@ export const FIT_DEFAULTS = {
 /** The fitted model, computed from the snapshot at runtime by fitModel(): the OLS launch
  * fit, the logistic token-odds fit, and the held-out validation numbers, all as fitted. */
 export interface FittedModel {
-  /** log10(launch value) = launch_intercept + launch_tvl x log10(TVL) + launch_age x log10(age) + launch_chains x extra chains. */
+  /** log10(launch value) = launch_intercept + launch_tvl x log10(TVL). Age and chain
+   * breadth were fitted and dropped (see fitModel): the age coefficient flips sign
+   * between sample splits and keeping them worsens the walk-forward error. */
   launch_intercept: number;
   launch_tvl: number;
-  launch_age: number;
-  launch_chains: number;
   /** The cohort curve underneath the hazard: F(age) = 1 / (1 + exp(-(odds_intercept + odds_age x log10(age)))), the fitted share of protocols of that age that record a token. */
   odds_intercept: number;
   odds_age: number;
@@ -103,7 +103,7 @@ export interface FittedModel {
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -141,6 +141,13 @@ export interface BoardRow {
     age_days: number | null;
   };
   farm_steps: string[];
+  /** The farm verdict, computed from this row's own figures (see farmVerdict): the
+   * deposit's expected share of implied value against what the farm costs. FARM when
+   * the expected share covers the cost, THIN when it covers at least a quarter, else SKIP. */
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  verdict_ev_usd: number;
+  verdict_cost_usd: number;
+  verdict_ratio: number;
 }
 
 /** The dashboard's compact view of one row, farm plan included. */
@@ -163,6 +170,11 @@ export interface RadarRow {
   chain_multiplier: number;
   derivative_multiplier: number;
   farm_steps: string[];
+  /** The farm verdict, computed from this row's own figures (see farmVerdict). */
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  verdict_ev_usd: number;
+  verdict_cost_usd: number;
+  verdict_ratio: number;
   /** Per-row interpretation, board rows only (see buildRowContexts): category standing,
    * growth and age percentiles, the factor carrying the rank, and one sentence saying so.
    * Derivative rows carry no context. */
@@ -170,7 +182,7 @@ export interface RadarRow {
   catSize?: number;
   growthPct?: number | null;
   agePct?: number | null;
-  dominant?: 'size' | 'age' | 'chain';
+  dominant?: 'size' | 'age';
   why?: string;
 }
 
@@ -336,19 +348,18 @@ function ols(x: number[][], y: number[]): number[] {
 }
 
 /** Extra chains, capped the way the old model capped them: at most 10 beyond the first. */
-function extraChains(protocol: SnapshotProtocol): number {
-  return Math.min(Math.max(protocol.chains.length - 1, 0), 10);
+/** The launch fit's design row for one protocol: [1, log10(TVL)]. Age and chain breadth
+ * were fitted and dropped (see fitModel): their coefficients do not survive held-out
+ * validation, so the fit is TVL alone. */
+function launchFeatures(protocol: SnapshotProtocol): number[] {
+  return [1, Math.log10(protocol.tvl_usd)];
 }
 
-/** Age in days, capped at ten years so one ancient listing cannot stretch the log scale. */
+/** Age in days, capped at ten years so one ancient listing cannot stretch the log scale.
+ * The launch fit no longer uses it; the token odds still do. */
 function ageForFit(age: number | null, unknownAgeDays: number): number {
   const a = age ?? unknownAgeDays;
   return Math.min(Math.max(a, 1), 3650);
-}
-
-/** The launch fit's design row for one protocol: [1, log10(TVL), log10(age), extra chains]. */
-function launchFeatures(protocol: SnapshotProtocol, asOf: string, unknownAgeDays: number): number[] {
-  return [1, Math.log10(protocol.tvl_usd), Math.log10(ageForFit(ageDays(asOf, protocol.listed_at), unknownAgeDays)), extraChains(protocol)];
 }
 
 /** The fitted cohort share at an age in days: the share of protocols of that age that record a token. */
@@ -399,14 +410,19 @@ function fitLogistic(xs: number[][], ys: number[]): number[] {
 }
 
 /**
- * Fit the radar-3 model to the snapshot itself, at runtime:
+ * Fit the radar-4 model to the snapshot itself, at runtime:
  *
- * Launch value: OLS of log10(market cap) on [1, log10(TVL), log10(age), extra chains]
- * over the traded-token protocols that carry a usable label (a positive market cap, a
- * listing date and a reported seven-day growth figure). Seven-day growth was fitted and
- * dropped: its coefficient is indistinguishable from zero (t = -1.3) and flips sign
- * across sample splits, so the fit sets it to zero instead of letting sampling noise
- * punish growing protocols.
+ * Launch value: OLS of log10(market cap) on [1, log10(TVL)] over the traded-token
+ * protocols that carry a usable label (a positive market cap, a listing date and a
+ * reported seven-day growth figure). Age, chain breadth and seven-day growth were all
+ * fitted and dropped: the age coefficient flips sign between sample splits (+0.99 on
+ * the oldest 70% by listing date, -0.23 on the full set), and keeping age in the fit
+ * worsens the newest-30% walk-forward error from x5.5 to x10.3 while barely moving
+ * leave-one-out (x4.4 against x4.5); chain breadth adds nothing held-out either, and
+ * growth's coefficient is indistinguishable from zero (t = -1.3). The fit sets all three
+ * to zero instead of letting sampling noise punish growing, old or single-chain
+ * protocols. The hazard, not the launch fit, is what separates young protocols from
+ * old ones at the same size.
  *
  * Token odds: a logistic fit of "records a token" on log10(age) over every protocol with
  * a known listing date, by Newton iterations from zero (deterministic). The odds factor
@@ -431,7 +447,7 @@ export function fitModel(snapshot: Snapshot): FittedModel {
       p.change_7d !== null,
   );
   if (labels.length < 10) throw new SnapshotError(`only ${labels.length} traded-token protocols can anchor the launch fit`);
-  const design = labels.map((p) => launchFeatures(p, snapshot.as_of, unknownAgeDays));
+  const design = labels.map((p) => launchFeatures(p));
   const target = labels.map((p) => Math.log10(p.mcap_usd as number));
   const beta = ols(design, target);
   const mean = target.reduce((s, v) => s + v, 0) / target.length;
@@ -508,8 +524,6 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   return {
     launch_intercept: beta[0]!,
     launch_tvl: beta[1]!,
-    launch_age: beta[2]!,
-    launch_chains: beta[3]!,
     odds_intercept: w[0]!,
     odds_age: w[1]!,
     derivative_discount: FIT_DEFAULTS.derivative_discount,
@@ -546,11 +560,12 @@ export function impliedValue(
 } {
   const age = ageDays(asOf, protocol.listed_at);
   const ageFit = ageForFit(age, fit.unknown_age_days);
-  const launchValue = Math.pow(10, fit.launch_intercept + fit.launch_tvl * Math.log10(protocol.tvl_usd) + fit.launch_age * Math.log10(ageFit) + fit.launch_chains * extraChains(protocol));
+  const launchValue = Math.pow(10, fit.launch_intercept + fit.launch_tvl * Math.log10(protocol.tvl_usd));
   const odds = tokenOdds(ageFit, fit.odds_intercept, fit.odds_age);
   // Growth was fitted and dropped (see fitModel): its multiplier is exactly 1.
   const growthMult = 1;
-  const chainMult = Math.pow(10, fit.launch_chains * extraChains(protocol));
+  // Chain breadth was fitted and dropped (see fitModel): its multiplier is exactly 1.
+  const chainMult = 1;
   const derivativeMult = isDerivativeType(protocol) ? fit.derivative_discount : 1;
   const implied = Math.max(1, Math.round(launchValue * odds * derivativeMult));
   return { implied, launchValue, odds, growthMult, chainMult, derivativeMult, age };
@@ -577,32 +592,39 @@ export function buildBoard(snapshot: Snapshot, fit: FittedModel): BoardRow[] {
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    launch_type: isDerivativeType(s.p) ? 'derivative' : 'clean',
-    age_days: s.v.age,
-    implied_value_usd: s.v.implied,
-    model: {
-      launch_value: Math.round(s.v.launchValue),
-      odds: round4(s.v.odds),
-      growth_multiplier: round4(s.v.growthMult),
-      chain_multiplier: round4(s.v.chainMult),
-      derivative_multiplier: round4(s.v.derivativeMult),
+  return scored.map((s, i) => {
+    const verdict = farmVerdict(s.p, s.v.implied, s.v.age);
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      gecko_id: s.p.gecko_id,
+      symbol: s.p.symbol,
+      token_status: 'pre-token',
+      launch_type: isDerivativeType(s.p) ? 'derivative' : 'clean',
       age_days: s.v.age,
-    },
-    farm_steps: farmSteps(s.p, s.v.age).map(stepText),
-  }));
+      implied_value_usd: s.v.implied,
+      model: {
+        launch_value: Math.round(s.v.launchValue),
+        odds: round4(s.v.odds),
+        growth_multiplier: round4(s.v.growthMult),
+        chain_multiplier: round4(s.v.chainMult),
+        derivative_multiplier: round4(s.v.derivativeMult),
+        age_days: s.v.age,
+      },
+      farm_steps: farmSteps(s.p, s.v.age).map(stepText),
+      verdict: verdict.verdict,
+      verdict_ev_usd: verdict.ev_usd,
+      verdict_cost_usd: verdict.cost_usd,
+      verdict_ratio: verdict.ratio,
+    };
+  });
 }
 
 /** The derivative products, scored the same way and ranked among themselves, strongest first.
@@ -616,26 +638,33 @@ export function derivativeRows(snapshot: Snapshot, fit: FittedModel): RadarRow[]
       return { p, v };
     });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    launch_type: 'derivative',
-    age_days: s.v.age,
-    implied_value_usd: s.v.implied,
-    launch_value: Math.round(s.v.launchValue),
-    odds: round4(s.v.odds),
-    growth_multiplier: round4(s.v.growthMult),
-    chain_multiplier: round4(s.v.chainMult),
-    derivative_multiplier: round4(s.v.derivativeMult),
-    farm_steps: farmSteps(s.p, s.v.age).map(stepText),
-  }));
+  return scored.map((s, i) => {
+    const verdict = farmVerdict(s.p, s.v.implied, s.v.age);
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      launch_type: 'derivative',
+      age_days: s.v.age,
+      implied_value_usd: s.v.implied,
+      launch_value: Math.round(s.v.launchValue),
+      odds: round4(s.v.odds),
+      growth_multiplier: round4(s.v.growthMult),
+      chain_multiplier: round4(s.v.chainMult),
+      derivative_multiplier: round4(s.v.derivativeMult),
+      farm_steps: farmSteps(s.p, s.v.age).map(stepText),
+      verdict: verdict.verdict,
+      verdict_ev_usd: verdict.ev_usd,
+      verdict_cost_usd: verdict.cost_usd,
+      verdict_ratio: verdict.ratio,
+    };
+  });
 }
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -804,6 +833,75 @@ export function gasFor(chain: string): GasTier {
   return GAS_FALLBACK;
 }
 
+/** The numeric cost of one farm's gas, in dollars: first + setup + weekly x weeks held.
+ * Each figure is the midpoint of the range the plan states for the same tier — Ethereum
+ * $12.50 / $12.50 / $25 a week, an L2 $0.50 / $0.50 / $1, a cheap L1 $0.25 / $0.25 /
+ * $0.50, TRON $2 / $2 / $3.50, any other chain $1.50 / $1.50 / $2 — so the verdict and
+ * the plan cost the same farm, in the same dollars. */
+function gasCostUsd(chain: string, holdDays: number): number {
+  const c = chain.toLowerCase();
+  let first: number;
+  let setup: number;
+  let weekly: number;
+  if (c === 'ethereum') {
+    first = 12.5;
+    setup = 12.5;
+    weekly = 25;
+  } else if (c === 'tron') {
+    first = 2;
+    setup = 2;
+    weekly = 3.5;
+  } else if (c === 'bnb chain' || c === 'binance smart chain' || c === 'binance') {
+    first = 0.25;
+    setup = 0.25;
+    weekly = 0.5;
+  } else if (GAS_L2_CHAINS.has(c)) {
+    first = 0.5;
+    setup = 0.5;
+    weekly = 1;
+  } else if (GAS_CHEAP_L1_CHAINS.has(c)) {
+    first = 0.25;
+    setup = 0.25;
+    weekly = 0.5;
+  } else {
+    first = 1.5;
+    setup = 1.5;
+    weekly = 2;
+  }
+  return first + setup + weekly * Math.ceil(holdDays / 7);
+}
+
+/** A farm verdict: the deposit's expected share of the row's implied value against what
+ * the farm costs. The expected share is implied value x (capital / TVL) — the deposit's
+ * pro-rata share of the protocol, priced at the fitted implied value — and the cost is
+ * the capital plus the gas at the midpoints of the plan's own ranges. It assumes any
+ * allocation is shared in proportion to TVL supplied, which is the most generous case
+ * the snapshot supports: the model does not know the allocation rule, so the expected
+ * share is an upper bound, and a row that fails even here fails on the plan's own
+ * figures. FARM when the expected share covers the cost, THIN when it covers at least
+ * a quarter of it, else SKIP. */
+export interface FarmVerdict {
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  ev_usd: number;
+  cost_usd: number;
+  ratio: number;
+}
+
+export function farmVerdict(p: SnapshotProtocol, impliedUsd: number, age: number | null): FarmVerdict {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const cost = capital + gasCostUsd(chainOf(p), hold);
+  const ev = impliedUsd * (capital / p.tvl_usd);
+  const ratio = cost > 0 ? ev / cost : 0;
+  const verdict = ratio > 1 ? 'FARM' : ratio > 0.25 ? 'THIN' : 'SKIP';
+  return {
+    verdict,
+    ev_usd: Math.round(ev * 100) / 100,
+    cost_usd: Math.round(cost * 100) / 100,
+    ratio: round4(ratio),
+  };
+}
+
 /** What can go wrong with this kind of farm, one line per family. */
 export function riskFor(family: string): string {
   switch (family) {
@@ -918,7 +1016,7 @@ export interface RowContext {
   catSize: number;
   growthPct: number | null;
   agePct: number | null;
-  dominant: 'size' | 'age' | 'chain';
+  dominant: 'size' | 'age';
   why: string;
 }
 
@@ -948,41 +1046,36 @@ function percentile(value: number, set: number[]): number {
   return Math.round((set.filter((v) => v < value).length / set.length) * 100);
 }
 
-/** The one sentence that interprets a row's rank. Every clause comes from computed fields;
- * a driver whose clause cannot be stated truthfully (null age, a single chain) falls back
- * to the size sentence with the clauses that exist. Growth never carries a rank: the fit
- * sets its effect to zero (see fitModel), so it is not a candidate driver. */
+/** The one sentence that interprets a row's rank. It leads with the fitted composition —
+ * launch value times hazard equals implied value — and only then names the factor that
+ * carries the rank, so the sentence cannot be read as "this is only a size ranking":
+ * the launch value is fitted on TVL alone, and the hazard is what moves a young
+ * protocol above an old one at the same size. Every clause comes from computed fields. */
 function whySentence(
   row: BoardRow,
   ctx: { catRank: number; catSize: number; growthPct: number | null; agePct: number | null; dominant: RowContext['dominant'] },
 ): string {
   const tvl = fmtUsdShort(row.tvl_usd);
+  const launch = fmtUsdShort(row.model.launch_value);
+  const implied = fmtUsdShort(row.implied_value_usd);
   const category = row.category ?? 'Other';
+  const oddsPct = Math.round(row.model.odds * 100);
+  const head = `Fitted launch value ${launch} on ${tvl} of TVL at ${fmtAgeShort(row.age_days)}; the 12-month hazard is ${oddsPct}% — implied ${implied}.`;
   if (ctx.dominant === 'age' && row.age_days !== null) {
-    const oddsPct = Math.round(row.model.odds * 100);
-    return `Age carries this rank: ${fmtAgeShort(row.age_days)} with no token, and the fitted 12-month hazard is ${oddsPct}% — the share of protocols still tokenless at this age that list within the next year, on ${tvl} of TVL.`;
+    return `${head} The hazard is what lifts this row: ${fmtAgeShort(row.age_days)} with no token carries a ${oddsPct}% hazard — the share of protocols still tokenless at this age that list within the next year.`;
   }
-  if (ctx.dominant === 'chain' && row.chains.length > 1) {
-    return `Breadth carries this rank: ${row.chains.length} chains lift the value by x${row.model.chain_multiplier.toFixed(2)}, on ${tvl} of TVL.`;
-  }
-  return `Size carries this rank: ${tvl} is #${ctx.catRank} of ${ctx.catSize} ${category} on the board.`;
+  return `${head} Size is the largest single input: ${tvl} is #${ctx.catRank} of ${ctx.catSize} ${category} on the board.`;
 }
 
 /** A context for every board row. `dominant` is the factor whose value stands furthest above
- * the board median, over the size factor, the combined age factor (fitted launch-age effect
- * times token odds) and the chain factor; ties keep the earlier factor (size, then age,
- * then chain). Growth is not a candidate: the fit sets it to zero. */
+ * the board median, over the size factor (the fitted launch value, TVL alone) and the
+ * hazard (the 12-month token odds); ties keep the earlier factor (size, then age).
+ * Growth and chain breadth are not candidates: the fit sets both effects to zero. */
 export function buildRowContexts(board: BoardRow[], fit: FittedModel): Map<string, RowContext> {
   const sizeFactor = (r: BoardRow): number => Math.pow(10, fit.launch_tvl * Math.log10(r.tvl_usd));
-  const ageFactor = (r: BoardRow): number => {
-    const ageFit = ageForFit(r.age_days, fit.unknown_age_days);
-    return Math.pow(10, fit.launch_age * Math.log10(ageFit)) * r.model.odds;
-  };
-  const chainFactor = (r: BoardRow): number => r.model.chain_multiplier;
+  const ageFactor = (r: BoardRow): number => r.model.odds;
   const medSize = median(board.map(sizeFactor));
   const medAge = median(board.map(ageFactor));
-  const medChain = median(board.map(chainFactor));
-  const medianTvl = median(board.map((r) => r.tvl_usd));
   const growthSet = board.filter((r) => r.change_7d !== null).map((r) => r.change_7d as number);
   const ageSet = board.filter((r) => r.age_days !== null).map((r) => r.age_days as number);
   const byCategory = new Map<string, BoardRow[]>();
@@ -1002,17 +1095,10 @@ export function buildRowContexts(board: BoardRow[], fit: FittedModel): Map<strin
     const ratios = {
       size: sizeFactor(r) / medSize,
       age: ageFactor(r) / medAge,
-      chain: chainFactor(r) / medChain,
     };
     let dominant: RowContext['dominant'] = 'size';
-    let best = ratios.size;
-    if (ratios.age > best) {
+    if (ratios.age > ratios.size) {
       dominant = 'age';
-      best = ratios.age;
-    }
-    if (ratios.chain > best) {
-      dominant = 'chain';
-      best = ratios.chain;
     }
     const partial = { catRank, catSize: siblings.length, growthPct, agePct, dominant };
     contexts.set(r.slug, { ...partial, why: whySentence(r, partial) });
@@ -1042,6 +1128,10 @@ export function radarRow(row: BoardRow, context?: RowContext): RadarRow {
     chain_multiplier: row.model.chain_multiplier,
     derivative_multiplier: row.model.derivative_multiplier,
     farm_steps: row.farm_steps,
+    verdict: row.verdict,
+    verdict_ev_usd: row.verdict_ev_usd,
+    verdict_cost_usd: row.verdict_cost_usd,
+    verdict_ratio: row.verdict_ratio,
     catRank: context?.catRank,
     catSize: context?.catSize,
     growthPct: context ? context.growthPct : undefined,
@@ -1174,6 +1264,8 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (r.verdict !== 'FARM' && r.verdict !== 'THIN' && r.verdict !== 'SKIP') return `${r.slug} has no farm verdict`;
+    if (!(r.verdict_cost_usd > 0) || !(r.verdict_ev_usd >= 0) || !(r.verdict_ratio >= 0)) return `${r.slug} has a farm verdict without its figures`;
   }
   return null;
 }
